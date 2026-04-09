@@ -1,0 +1,1016 @@
+**Install Libraries**
+# Install all required libraries
+!pip install torch torchvision gradio kaggle scikit-learn matplotlib seaborn pillow anthropic -q
+
+print("✅ All libraries installed!")# Install all required libraries
+!pip install torch torchvision gradio kaggle scikit-learn matplotlib seaborn pillow anthropic -q
+
+print("✅ All libraries installed!")
+**Connect Google Drive**
+# Connect your Google Drive (to save your trained model)
+from google.colab import drive
+drive.mount('/content/drive')
+
+import os
+os.makedirs('/content/drive/MyDrive/tomato_model', exist_ok=True)
+os.makedirs('/content/outputs', exist_ok=True)
+
+print("✅ Google Drive connected and folders created!")
+**Upload Kaggle key and download dataset**
+# Upload your kaggle.json file
+from google.colab import files
+
+print("Please select your kaggle.json file...")
+files.upload()  # A file picker will appear — choose kaggle.json
+
+# Set it up so Kaggle commands work
+import os
+os.makedirs('/root/.kaggle', exist_ok=True)
+!cp kaggle.json /root/.kaggle/
+!chmod 600 /root/.kaggle/kaggle.json
+
+print("✅ Kaggle API key configured!")
+# Download the dataset (this takes 2-3 minutes)
+print("Downloading dataset... please wait...")
+
+!kaggle datasets download -d anamikachhabra/leaf-based-tomato-plant-disease-recognition-data
+
+# Unzip it
+!unzip -q leaf-based-tomato-plant-disease-recognition-data.zip -d /content/data
+
+print("✅ Dataset downloaded and extracted!")
+print("Total files:")
+!find /content/data -name "*.jpg" -o -name "*.png" | wc -l
+**To Check unzip work proprly**
+# Let's see what actually got extracted
+import os
+
+for root, dirs, files in os.walk('/content/data'):
+    level = root.replace('/content/data', '').count(os.sep)
+    indent = ' ' * 2 * level
+    print(f'{indent}{os.path.basename(root)}/ ({len(files)} files)')
+# Set the correct dataset paths
+TRAIN_DIR = '/content/data/plant_disease_dataset_10_classes_split/plant_disease_dataset_10_classes_split/train'
+TEST_DIR  = '/content/data/plant_disease_dataset_10_classes_split/plant_disease_dataset_10_classes_split/test'
+
+# Verify
+import os
+train_classes = os.listdir(TRAIN_DIR)
+print(f"✅ Train folder found!")
+print(f"✅ Number of disease classes: {len(train_classes)}")
+print(f"\nClasses found:")
+for cls in sorted(train_classes):
+    count = len(os.listdir(os.path.join(TRAIN_DIR, cls)))
+    print(f"  {cls}: {count} images")
+### **Step 2 — EDA (Exploring the Data)**
+**All imports**
+import os
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from PIL import Image
+import json
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms, models
+from torch.optim.lr_scheduler import StepLR
+from sklearn.metrics import classification_report, confusion_matrix, f1_score
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"✅ Using device: {device}")
+
+TRAIN_DIR = '/content/data/plant_disease_dataset_10_classes_split/plant_disease_dataset_10_classes_split/train'
+TEST_DIR  = '/content/data/plant_disease_dataset_10_classes_split/plant_disease_dataset_10_classes_split/test'
+**Bar chart showing image count per disease:**
+# Count images in each class
+class_counts = {}
+for cls in sorted(os.listdir(TRAIN_DIR)):
+    path = os.path.join(TRAIN_DIR, cls)
+    count = len(os.listdir(path))
+    class_counts[cls] = count
+
+# Clean up long names for display
+short_names = {
+    'Tomato_Bacterial_spot'                        : 'Bacterial Spot',
+    'Tomato_Early_blight'                          : 'Early Blight',
+    'Tomato_Late_blight'                           : 'Late Blight',
+    'Tomato_Leaf_Mold'                             : 'Leaf Mold',
+    'Tomato_Septoria_leaf_spot'                    : 'Septoria Spot',
+    'Tomato_Spider_mites_Two_spotted_spider_mite'  : 'Spider Mites',
+    'Tomato__Target_Spot'                          : 'Target Spot',
+    'Tomato__Tomato_YellowLeaf__Curl_Virus'        : 'Yellow Curl Virus',
+    'Tomato__Tomato_mosaic_virus'                  : 'Mosaic Virus',
+    'Tomato_healthy'                               : 'Healthy',
+}
+
+labels = [short_names[k] for k in class_counts.keys()]
+counts = list(class_counts.values())
+
+plt.figure(figsize=(14, 5))
+bars = plt.bar(labels, counts, color='steelblue', edgecolor='black')
+plt.xticks(rotation=45, ha='right', fontsize=10)
+plt.title('Number of Images per Disease Class (Training Set)', fontsize=13)
+plt.ylabel('Number of Images')
+for bar, val in zip(bars, counts):
+    plt.text(bar.get_x() + bar.get_width()/2,
+             bar.get_height() + 20, str(val),
+             ha='center', fontsize=9)
+plt.tight_layout()
+plt.savefig('/content/outputs/class_distribution.png', dpi=150)
+plt.show()
+print("✅ Chart saved!")
+**See sample images from each disease class**
+# Show one sample image from each class
+classes = sorted(os.listdir(TRAIN_DIR))
+fig, axes = plt.subplots(2, 5, figsize=(18, 8))
+axes = axes.flatten()
+
+for idx, cls in enumerate(classes):
+    cls_path = os.path.join(TRAIN_DIR, cls)
+    img_file = random.choice(os.listdir(cls_path))
+    img = Image.open(os.path.join(cls_path, img_file)).convert('RGB')
+    axes[idx].imshow(img)
+    axes[idx].set_title(short_names[cls], fontsize=10)
+    axes[idx].axis('off')
+
+plt.suptitle('Sample Images from Each Disease Class', fontsize=14)
+plt.tight_layout()
+plt.savefig('/content/outputs/sample_images.png', dpi=150)
+plt.show()
+print("✅ Sample images saved!")
+# **Step 3 — Prepare Data for Training! 🚀**
+**Save class names and set up transforms**
+import json
+from torchvision import datasets, transforms
+from torch.utils.data import DataLoader
+from copy import deepcopy
+
+# Save class names for later use in the app
+train_dataset_temp = datasets.ImageFolder(root=TRAIN_DIR)
+class_names = train_dataset_temp.classes
+print(f"✅ Classes: {class_names}")
+
+os.makedirs('/content/outputs', exist_ok=True)
+with open('/content/outputs/class_names.json', 'w') as f:
+    json.dump(class_names, f)
+print("✅ Class names saved!")
+
+# Training transforms — with augmentation to prevent overfitting
+train_transforms = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.RandomVerticalFlip(p=0.3),
+    transforms.RandomRotation(degrees=30),
+    transforms.ColorJitter(brightness=0.3, contrast=0.3,
+                           saturation=0.3, hue=0.1),
+    transforms.RandomResizedCrop(224, scale=(0.8, 1.0)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                         std= [0.229, 0.224, 0.225])
+])
+
+# Validation/Test transforms — no augmentation, just resize and normalize
+val_test_transforms = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                         std= [0.229, 0.224, 0.225])
+])
+
+print("✅ Transforms ready!")
+**Create DataLoaders**
+# Load train and test datasets
+train_dataset = datasets.ImageFolder(root=TRAIN_DIR,
+                                     transform=train_transforms)
+test_dataset  = datasets.ImageFolder(root=TEST_DIR,
+                                     transform=val_test_transforms)
+
+# Split train into train + validation (90% train, 10% val)
+val_size   = int(0.1 * len(train_dataset))
+train_size = len(train_dataset) - val_size
+
+train_ds, val_ds = torch.utils.data.random_split(
+    train_dataset,
+    [train_size, val_size],
+    generator=torch.Generator().manual_seed(42)
+)
+
+# Create DataLoaders (these feed images into the model in batches)
+train_loader = DataLoader(train_ds,  batch_size=32,
+                          shuffle=True,  num_workers=2, pin_memory=True)
+val_loader   = DataLoader(val_ds,    batch_size=32,
+                          shuffle=False, num_workers=2, pin_memory=True)
+test_loader  = DataLoader(test_dataset, batch_size=32,
+                          shuffle=False, num_workers=2, pin_memory=True)
+
+print(f"✅ Train images   : {len(train_ds)}")
+print(f"✅ Val images     : {len(val_ds)}")
+print(f"✅ Test images    : {len(test_dataset)}")
+print(f"✅ DataLoaders ready!")
+**Build the ResNet-50 model**
+from torchvision import models
+
+def build_model(num_classes):
+    # Load ResNet-50 pretrained on ImageNet
+    model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1)
+
+    # Freeze all layers first (we only train our new layer initially)
+    for param in model.parameters():
+        param.requires_grad = False
+
+    # Replace the last layer with our own (10 disease classes)
+    in_features = model.fc.in_features
+    model.fc = nn.Sequential(
+        nn.Dropout(p=0.4),
+        nn.Linear(in_features, 256),
+        nn.ReLU(),
+        nn.Dropout(p=0.3),
+        nn.Linear(256, num_classes)
+    )
+    return model
+
+model = build_model(num_classes=10)
+model = model.to(device)
+
+trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"✅ ResNet-50 model built!")
+print(f"✅ Trainable parameters: {trainable:,}")
+
+# **Step 4 — Train the Model**
+**Set up loss function, optimizer and scheduler**
+# Loss function — measures how wrong the model is
+criterion = nn.CrossEntropyLoss()
+
+# Optimizer — adjusts the model to reduce the loss
+optimizer = optim.Adam(
+    filter(lambda p: p.requires_grad, model.parameters()),
+    lr=1e-4,
+    weight_decay=1e-4
+)
+
+# Scheduler — reduces learning rate every 5 epochs automatically
+scheduler = StepLR(optimizer, step_size=5, gamma=0.5)
+
+print("✅ Optimizer and loss function ready!")
+**Training and validation functions**
+def train_one_epoch(model, loader, optimizer, criterion):
+    model.train()
+    running_loss, correct, total = 0.0, 0, 0
+
+    for images, labels in loader:
+        images, labels = images.to(device), labels.to(device)
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item() * images.size(0)
+        _, predicted = outputs.max(1)
+        correct += predicted.eq(labels).sum().item()
+        total   += labels.size(0)
+
+    return running_loss / total, correct / total
+
+
+def validate(model, loader, criterion):
+    model.eval()
+    running_loss, correct, total = 0.0, 0, 0
+
+    with torch.no_grad():
+        for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+
+            running_loss += loss.item() * images.size(0)
+            _, predicted = outputs.max(1)
+            correct += predicted.eq(labels).sum().item()
+            total   += labels.size(0)
+
+    return running_loss / total, correct / total
+
+print("✅ Training functions ready!")
+**THE MAIN TRAINING LOOP**
+NUM_EPOCHS = 15
+best_val_acc = 0.0
+best_model_path = '/content/drive/MyDrive/tomato_model/best_model.pth'
+
+history = {'train_loss': [], 'train_acc': [],
+           'val_loss':   [], 'val_acc':   []}
+
+print("🚀 Training started!\n")
+print(f"{'Epoch':>5} | {'Train Loss':>10} | {'Train Acc':>9} | {'Val Loss':>8} | {'Val Acc':>7}")
+print("-" * 55)
+
+for epoch in range(1, NUM_EPOCHS + 1):
+
+    # After epoch 5 — unfreeze all layers for fine-tuning
+    if epoch == 6:
+        print("\n🔓 Unfreezing all layers for fine-tuning...\n")
+        for param in model.parameters():
+            param.requires_grad = True
+        optimizer = optim.Adam(model.parameters(),
+                               lr=1e-5, weight_decay=1e-4)
+        scheduler = StepLR(optimizer, step_size=3, gamma=0.5)
+
+    train_loss, train_acc = train_one_epoch(model, train_loader,
+                                            optimizer, criterion)
+    val_loss, val_acc     = validate(model, val_loader, criterion)
+    scheduler.step()
+
+    history['train_loss'].append(train_loss)
+    history['train_acc'].append(train_acc)
+    history['val_loss'].append(val_loss)
+    history['val_acc'].append(val_acc)
+
+    print(f"{epoch:>5} | {train_loss:>10.4f} | {train_acc:>8.2%} | "
+          f"{val_loss:>8.4f} | {val_acc:>7.2%}")
+
+    # Save best model
+    if val_acc > best_val_acc:
+        best_val_acc = val_acc
+        torch.save({
+            'epoch'      : epoch,
+            'model_state': model.state_dict(),
+            'class_names': class_names,
+            'val_acc'    : val_acc,
+        }, best_model_path)
+        print(f"         ⭐ Best model saved! Val Acc: {val_acc:.2%}")
+
+print(f"\n✅ Training complete! Best Val Accuracy: {best_val_acc:.2%}")
+**Plot training curves**
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+epochs_range = range(1, NUM_EPOCHS + 1)
+
+ax1.plot(epochs_range, history['train_loss'], label='Train Loss', marker='o')
+ax1.plot(epochs_range, history['val_loss'],   label='Val Loss',   marker='s')
+ax1.set_title('Loss Curve')
+ax1.set_xlabel('Epoch')
+ax1.set_ylabel('Loss')
+ax1.legend()
+ax1.grid(True)
+
+ax2.plot(epochs_range, history['train_acc'], label='Train Acc', marker='o')
+ax2.plot(epochs_range, history['val_acc'],   label='Val Acc',   marker='s')
+ax2.set_title('Accuracy Curve')
+ax2.set_xlabel('Epoch')
+ax2.set_ylabel('Accuracy')
+ax2.legend()
+ax2.grid(True)
+
+plt.suptitle('Training History', fontsize=14)
+plt.tight_layout()
+plt.savefig('/content/outputs/training_curves.png', dpi=150)
+plt.show()
+print("✅ Training curves saved!")
+
+# **Step 5 — Evaluate on Test Set**
+### **Load best model and run on test set**
+# Load the best saved model
+checkpoint = torch.load('/content/drive/MyDrive/tomato_model/best_model.pth',
+                        map_location=device)
+model.load_state_dict(checkpoint['model_state'])
+model.eval()
+print(f"✅ Best model loaded! (saved at Val Acc: {checkpoint['val_acc']:.2%})")
+
+# Run on test set
+all_preds, all_labels = [], []
+
+with torch.no_grad():
+    for images, labels in test_loader:
+        images = images.to(device)
+        outputs = model(images)
+        _, preds = outputs.max(1)
+        all_preds.extend(preds.cpu().numpy())
+        all_labels.extend(labels.numpy())
+
+print("✅ Test set predictions done!")
+**Print F1 score and full report**
+from sklearn.metrics import classification_report, f1_score
+
+# Short display names
+short_names = [
+    'Bacterial Spot', 'Early Blight', 'Late Blight',
+    'Leaf Mold', 'Septoria Spot', 'Spider Mites',
+    'Target Spot', 'Yellow Curl Virus', 'Mosaic Virus', 'Healthy'
+]
+
+# Macro F1 Score (this is what your project is evaluated on!)
+macro_f1 = f1_score(all_labels, all_preds, average='macro')
+print(f"🏆 Test Macro F1-Score : {macro_f1:.4f}  ({macro_f1:.2%})")
+print(f"━" * 50)
+
+# Per class breakdown
+print("\n📋 Full Classification Report:")
+print(classification_report(all_labels, all_preds,
+                            target_names=short_names, digits=4))
+**Confusion Matrix**
+from sklearn.metrics import confusion_matrix
+import seaborn as sns
+
+cm = confusion_matrix(all_labels, all_preds)
+
+plt.figure(figsize=(13, 10))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=short_names,
+            yticklabels=short_names)
+plt.title(f'Confusion Matrix  |  Macro F1: {macro_f1:.4f}', fontsize=13)
+plt.ylabel('True Label')
+plt.xlabel('Predicted Label')
+plt.xticks(rotation=45, ha='right', fontsize=9)
+plt.yticks(rotation=0, fontsize=9)
+plt.tight_layout()
+plt.savefig('/content/outputs/confusion_matrix.png', dpi=150)
+plt.show()
+print("✅ Confusion matrix saved!")
+**advisory function with this free version**
+# Free advisory system — no API key needed!
+DISEASE_ADVISORY = {
+    "Tomato_Bacterial_spot": {
+        "description": "Bacterial spot is a common tomato disease caused by Xanthomonas bacteria. It creates dark, water-soaked spots on leaves, stems, and fruits, eventually causing leaves to yellow and drop.",
+        "causes": [
+            "Warm, wet, and humid weather conditions",
+            "Contaminated seeds or transplants",
+            "Splashing water spreading bacteria between plants"
+        ],
+        "prevention": [
+            "Use certified disease-free seeds and transplants",
+            "Avoid overhead watering — use drip irrigation instead",
+            "Rotate crops every season to reduce soil bacteria"
+        ],
+        "treatment": [
+            "Apply copper-based bactericide spray every 7-10 days",
+            "Remove and destroy all infected leaves immediately",
+            "Reduce humidity by improving spacing between plants"
+        ]
+    },
+    "Tomato_Early_blight": {
+        "description": "Early blight is a fungal disease caused by Alternaria solani. It appears as dark brown spots with yellow rings (like a target) on older leaves first, then spreads upward.",
+        "causes": [
+            "Warm temperatures (24-29°C) combined with high humidity",
+            "Infected plant debris left in the soil from previous season",
+            "Stressed or nutrient-deficient plants are more vulnerable"
+        ],
+        "prevention": [
+            "Remove dead plant debris after each growing season",
+            "Mulch around plants to prevent soil splash onto leaves",
+            "Ensure adequate nitrogen fertilization to keep plants healthy"
+        ],
+        "treatment": [
+            "Apply fungicide containing chlorothalonil or mancozeb",
+            "Remove infected lower leaves as soon as spots appear",
+            "Spray neem oil solution weekly as an organic option"
+        ]
+    },
+    "Tomato_Late_blight": {
+        "description": "Late blight is a devastating disease caused by Phytophthora infestans. It spreads rapidly in cool, wet conditions and can destroy an entire crop within days if untreated.",
+        "causes": [
+            "Cool temperatures (10-20°C) with prolonged leaf wetness",
+            "Wind carrying spores from infected fields nearby",
+            "Infected potato plants or volunteer tomatoes nearby"
+        ],
+        "prevention": [
+            "Plant resistant tomato varieties when available",
+            "Avoid overhead irrigation, especially in evenings",
+            "Space plants well apart for good air circulation"
+        ],
+        "treatment": [
+            "Apply fungicide with metalaxyl or cymoxanil immediately",
+            "Remove and bag all infected plant parts — do not compost",
+            "Spray preventively every 5-7 days during wet weather"
+        ]
+    },
+    "Tomato_Leaf_Mold": {
+        "description": "Leaf mold is caused by the fungus Passalora fulva. It causes yellow patches on the upper leaf surface and olive-green to gray mold on the underside, mainly in greenhouse conditions.",
+        "causes": [
+            "High humidity above 85% inside greenhouses",
+            "Poor air circulation and overcrowded plants",
+            "Temperatures between 20-25°C with wet foliage"
+        ],
+        "prevention": [
+            "Keep greenhouse humidity below 85% using ventilation",
+            "Remove lower leaves to improve air flow at base",
+            "Avoid wetting leaves when watering plants"
+        ],
+        "treatment": [
+            "Apply fungicide with mancozeb or copper oxychloride",
+            "Prune infected leaves and dispose of them safely",
+            "Increase ventilation and reduce humidity immediately"
+        ]
+    },
+    "Tomato_Septoria_leaf_spot": {
+        "description": "Septoria leaf spot is caused by the fungus Septoria lycopersici. It produces small circular spots with dark borders and grey centres, causing leaves to yellow and drop from the bottom up.",
+        "causes": [
+            "Warm, wet weather with temperatures of 20-25°C",
+            "Fungal spores splashed from soil onto lower leaves",
+            "Infected plant debris remaining in the field"
+        ],
+        "prevention": [
+            "Mulch soil surface to prevent spore splashing",
+            "Stake plants to keep foliage off the ground",
+            "Practice 2-3 year crop rotation with non-solanaceous crops"
+        ],
+        "treatment": [
+            "Apply copper-based or chlorothalonil fungicide weekly",
+            "Remove infected leaves starting from the bottom",
+            "Avoid working with plants when foliage is wet"
+        ]
+    },
+    "Tomato_Spider_mites_Two_spotted_spider_mite": {
+        "description": "Two-spotted spider mites are tiny pests that feed on leaf cells, causing a stippled, bronze appearance on leaves. Severe infestations lead to webbing on leaves and eventual leaf drop.",
+        "causes": [
+            "Hot, dry weather conditions accelerate mite reproduction",
+            "Dusty conditions along field edges favour mite spread",
+            "Overuse of broad-spectrum pesticides kills natural predators"
+        ],
+        "prevention": [
+            "Keep plants well-watered as drought stress attracts mites",
+            "Spray water on leaf undersides regularly to dislodge mites",
+            "Encourage natural predators like ladybugs in the field"
+        ],
+        "treatment": [
+            "Apply miticide or insecticidal soap to leaf undersides",
+            "Spray neem oil mixed with water every 5-7 days",
+            "Introduce predatory mites like Phytoseiulus persimilis"
+        ]
+    },
+    "Tomato__Target_Spot": {
+        "description": "Target spot is caused by the fungus Corynespora cassiicola. It produces circular brown lesions with concentric rings resembling a target, affecting leaves, stems, and fruits.",
+        "causes": [
+            "Warm, humid conditions with temperatures above 20°C",
+            "High plant density causing poor air circulation",
+            "Infected seeds or transplants introducing the fungus"
+        ],
+        "prevention": [
+            "Use wider plant spacing to improve air circulation",
+            "Avoid overhead irrigation to keep foliage dry",
+            "Use disease-free certified seeds for planting"
+        ],
+        "treatment": [
+            "Apply fungicide containing azoxystrobin or chlorothalonil",
+            "Remove and destroy all visibly infected plant material",
+            "Spray preventively at first sign of disease symptoms"
+        ]
+    },
+    "Tomato__Tomato_YellowLeaf__Curl_Virus": {
+        "description": "Tomato Yellow Leaf Curl Virus (TYLCV) is spread by whiteflies. Infected plants show upward leaf curling, yellowing, stunted growth, and drastically reduced fruit production.",
+        "causes": [
+            "Whiteflies (Bemisia tabaci) transmitting the virus while feeding",
+            "Infected transplants or weeds carrying the virus nearby",
+            "Warm weather that increases whitefly population rapidly"
+        ],
+        "prevention": [
+            "Use yellow sticky traps to monitor and catch whiteflies",
+            "Cover young plants with insect-proof mesh or row covers",
+            "Plant resistant tomato varieties like HM 7882 or Tylka"
+        ],
+        "treatment": [
+            "Remove and destroy infected plants immediately to stop spread",
+            "Apply insecticide to control whitefly population on healthy plants",
+            "There is no cure — focus on controlling the whitefly vector"
+        ]
+    },
+    "Tomato__Tomato_mosaic_virus": {
+        "description": "Tomato Mosaic Virus (ToMV) causes a distinctive mosaic pattern of light and dark green on leaves, along with leaf distortion and stunted plant growth, reducing fruit yield significantly.",
+        "causes": [
+            "Direct contact transmission through infected tools or hands",
+            "Infected seeds passing the virus to new plants",
+            "Aphids and other insects spreading the virus between plants"
+        ],
+        "prevention": [
+            "Disinfect all tools with bleach solution before use",
+            "Wash hands thoroughly before handling plants",
+            "Remove and destroy infected plants and nearby weeds"
+        ],
+        "treatment": [
+            "No chemical cure exists — remove infected plants immediately",
+            "Control aphid populations with insecticidal soap spray",
+            "Plant virus-resistant tomato varieties in future seasons"
+        ]
+    },
+    "Tomato_healthy": {
+        "description": "Your tomato plant appears healthy with no signs of disease detected. Healthy tomato leaves are deep green, firm, and free from spots, discolouration, or deformities.",
+        "causes": [
+            "No disease detected — plant is growing normally",
+            "Good growing conditions are being maintained",
+            "Proper care and monitoring is paying off"
+        ],
+        "prevention": [
+            "Continue regular watering at the base of the plant",
+            "Monitor leaves weekly for any early signs of disease",
+            "Maintain proper fertilization schedule for strong immunity"
+        ],
+        "treatment": [
+            "No treatment needed at this time",
+            "Continue current care routine",
+            "Keep the area around plants free from weeds and debris"
+        ]
+    }
+}
+
+def get_crop_advisory(disease_name: str) -> str:
+    """Get farming advice for a detected disease."""
+
+    # Find the matching advisory
+    info = DISEASE_ADVISORY.get(disease_name)
+
+    if not info:
+        return "Advisory not available for this disease."
+
+    clean_name = disease_name.replace('_', ' ').replace('Tomato ', '').strip()
+
+    advisory = f"""
+🌿 **Disease Description**
+{info['description']}
+
+⚠️ **Causes**
+- {info['causes'][0]}
+- {info['causes'][1]}
+- {info['causes'][2]}
+
+🛡️ **Preventive Measures**
+- {info['prevention'][0]}
+- {info['prevention'][1]}
+- {info['prevention'][2]}
+
+💊 **Treatment Suggestions**
+- {info['treatment'][0]}
+- {info['treatment'][1]}
+- {info['treatment'][2]}
+"""
+    return advisory
+
+
+# Test it
+print("🔍 Testing advisory for Early Blight...\n")
+print("=" * 60)
+print(get_crop_advisory("Tomato_Early_blight"))
+print("=" * 60)
+print("\n✅ Advisory system working!")
+# **Step 7 — Gradio Web App**
+**Install and build the app**
+!pip install gradio -q
+
+import gradio as gr
+from torchvision import transforms
+from PIL import Image
+import torch
+import json
+
+# Load class names
+with open('/content/outputs/class_names.json') as f:
+    class_names = json.load(f)
+
+# Short display names for the UI
+display_names = {
+    'Tomato_Bacterial_spot'                       : '🦠 Bacterial Spot',
+    'Tomato_Early_blight'                         : '🍂 Early Blight',
+    'Tomato_Late_blight'                          : '🌑 Late Blight',
+    'Tomato_Leaf_Mold'                            : '🟤 Leaf Mold',
+    'Tomato_Septoria_leaf_spot'                   : '🔵 Septoria Leaf Spot',
+    'Tomato_Spider_mites_Two_spotted_spider_mite' : '🕷️ Spider Mites',
+    'Tomato__Target_Spot'                         : '🎯 Target Spot',
+    'Tomato__Tomato_YellowLeaf__Curl_Virus'       : '🟡 Yellow Leaf Curl Virus',
+    'Tomato__Tomato_mosaic_virus'                 : '🧬 Mosaic Virus',
+    'Tomato_healthy'                              : '✅ Healthy',
+}
+
+# Image transform for inference
+infer_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406],
+                         [0.229, 0.224, 0.225])
+])
+
+model.eval()
+
+def predict(image):
+    """Takes uploaded image → returns disease + confidence + advisory."""
+
+    if image is None:
+        return "Please upload an image.", "", {}
+
+    # Preprocess image
+    img_tensor = infer_transform(image).unsqueeze(0).to(device)
+
+    # Get prediction
+    with torch.no_grad():
+        outputs = model(img_tensor)
+        probs   = torch.softmax(outputs, dim=1)
+        conf, pred_idx = probs.max(1)
+
+    predicted_class = class_names[pred_idx.item()]
+    confidence      = conf.item()
+
+    # Top 3 predictions for the bar chart
+    top3_probs, top3_idx = probs.topk(3, dim=1)
+    top3 = {
+        display_names[class_names[i]]: float(p)
+        for i, p in zip(top3_idx[0], top3_probs[0])
+    }
+
+    # Result text
+    result = f"## {display_names[predicted_class]}\n"
+    result += f"**Confidence: {confidence:.1%}**\n\n---\n"
+    result += get_crop_advisory(predicted_class)
+
+    return result, top3
+
+
+# Build the Gradio interface
+with gr.Blocks(title="🍅 Tomato Disease Detector",
+               theme=gr.themes.Soft()) as demo:
+
+    gr.Markdown("""
+    # 🍅 Tomato Plant Disease Detector
+    ### Upload a tomato leaf image to detect disease and get expert farming advice
+    ---
+    """)
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            image_input = gr.Image(type="pil", label="📷 Upload Leaf Image")
+            analyze_btn = gr.Button("🔍 Analyze Leaf", variant="primary",
+                                    size="lg")
+
+        with gr.Column(scale=2):
+            result_output     = gr.Markdown(label="Result")
+            confidence_output = gr.Label(label="📊 Top 3 Predictions",
+                                         num_top_classes=3)
+
+    analyze_btn.click(
+        fn=predict,
+        inputs=image_input,
+        outputs=[result_output, confidence_output]
+    )
+
+    gr.Markdown("""
+    ---
+    **How to use:** Upload a clear photo of a tomato leaf → Click Analyze
+    **Model:** ResNet-50 | **Accuracy:** 98.33% | **F1 Score:** 0.9739
+    """)
+
+print("✅ App ready! Launching now...")
+demo.launch(share=True, debug=False)
+
+# **Create a Hugging Face**
+!pip install huggingface_hub -q
+
+from huggingface_hub import HfApi
+import os
+
+# ⬇️ Replace these with your details
+HF_TOKEN    = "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"              # ← your token here
+HF_USERNAME = "Kavyasakthivel"       # ← your HF username here
+SPACE_NAME  = "tomato-disease-detector-model"
+
+REPO_ID = f"{HF_USERNAME}/{SPACE_NAME}"
+
+api = HfApi()
+print(f"✅ Uploading to: https://huggingface.co/spaces/{REPO_ID}")
+# Delete old broken space
+api.delete_repo(
+    repo_id="Kavyasakthivel/tomato-disease-detector-model",
+    repo_type="space",
+    token=HF_TOKEN
+)
+print("✅ Old space deleted!")
+
+# Create fresh space
+api.create_repo(
+    repo_id="Kavyasakthivel/tomato-disease-detector-model",
+    repo_type="space",
+    space_sdk="gradio",
+    token=HF_TOKEN,
+    private=False
+)
+print("✅ New space created!")
+import os
+os.makedirs('/content/hf_space', exist_ok=True)
+
+# Fresh requirements.txt — nothing extra
+with open('/content/hf_space/requirements.txt', 'w') as f:
+    f.write("torch\ntorchvision\nPillow\n")
+
+print("✅ requirements.txt done!")
+
+# Fresh README with sdk_version 5.0.0
+with open('/content/hf_space/README.md', 'w') as f:
+    f.write("""---
+title: Tomato Disease Detector Model
+emoji: 🍅
+colorFrom: green
+colorTo: red
+sdk: gradio
+sdk_version: "5.0.0"
+app_file: app.py
+pinned: false
+---
+
+# Tomato Plant Disease Detector
+Upload a tomato leaf image to detect disease and get farming advice.
+- Accuracy: 98.33% | F1 Score: 0.9739
+- Model: ResNet-50 Transfer Learning
+- 10 disease classes detected
+""")
+
+print("✅ README.md done!")
+
+# Fresh app.py compatible with Gradio 5
+with open('/content/hf_space/app.py', 'w') as f:
+    f.write('''import gradio as gr
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
+from PIL import Image
+import json
+
+with open("class_names.json") as f:
+    class_names = json.load(f)
+
+display_names = {
+    "Tomato_Bacterial_spot": "Bacterial Spot",
+    "Tomato_Early_blight": "Early Blight",
+    "Tomato_Late_blight": "Late Blight",
+    "Tomato_Leaf_Mold": "Leaf Mold",
+    "Tomato_Septoria_leaf_spot": "Septoria Leaf Spot",
+    "Tomato_Spider_mites_Two_spotted_spider_mite": "Spider Mites",
+    "Tomato__Target_Spot": "Target Spot",
+    "Tomato__Tomato_YellowLeaf__Curl_Virus": "Yellow Leaf Curl Virus",
+    "Tomato__Tomato_mosaic_virus": "Mosaic Virus",
+    "Tomato_healthy": "Healthy",
+}
+
+ADVISORY = {
+    "Tomato_Bacterial_spot": ("Bacterial spot is caused by Xanthomonas bacteria creating dark spots on leaves and fruits.", ["Warm wet weather", "Contaminated seeds", "Splashing water"], ["Use disease-free seeds", "Avoid overhead watering", "Rotate crops"], ["Apply copper bactericide", "Remove infected leaves", "Improve plant spacing"]),
+    "Tomato_Early_blight": ("Early blight is caused by Alternaria solani fungus appearing as brown spots with yellow rings.", ["Warm humid temperatures 24-29C", "Infected soil debris", "Nutrient-deficient plants"], ["Remove plant debris after season", "Mulch around plants", "Maintain nitrogen fertilization"], ["Apply chlorothalonil fungicide", "Remove infected lower leaves", "Spray neem oil weekly"]),
+    "Tomato_Late_blight": ("Late blight by Phytophthora infestans spreads rapidly in cool wet conditions destroying crops.", ["Cool temperatures 10-20C", "Wind spreading spores", "Infected plants nearby"], ["Plant resistant varieties", "Avoid evening irrigation", "Space plants for airflow"], ["Apply metalaxyl fungicide", "Remove infected parts", "Spray every 5-7 days"]),
+    "Tomato_Leaf_Mold": ("Leaf mold by Passalora fulva causes yellow patches and grey mold on leaf undersides.", ["Humidity above 85%", "Poor air circulation", "Wet foliage at 20-25C"], ["Keep humidity below 85%", "Remove lower leaves", "Avoid wetting leaves"], ["Apply mancozeb fungicide", "Prune infected leaves", "Increase ventilation"]),
+    "Tomato_Septoria_leaf_spot": ("Septoria leaf spot causes circular grey-centred spots making leaves yellow and drop.", ["Warm wet weather 20-25C", "Soil spores splashing up", "Infected plant debris"], ["Mulch to prevent splashing", "Stake plants off ground", "Practice crop rotation"], ["Apply copper fungicide weekly", "Remove leaves bottom-up", "Avoid working when wet"]),
+    "Tomato_Spider_mites_Two_spotted_spider_mite": ("Spider mites cause stippled bronze leaves and webbing, leading to leaf drop.", ["Hot dry weather", "Dusty field conditions", "Pesticide overuse killing predators"], ["Keep plants well watered", "Spray water on leaf undersides", "Encourage natural predators"], ["Apply miticide or insecticidal soap", "Spray neem oil every 5-7 days", "Introduce predatory mites"]),
+    "Tomato__Target_Spot": ("Target spot by Corynespora cassiicola creates circular lesions with concentric rings.", ["Warm humid conditions above 20C", "High plant density", "Infected seeds or transplants"], ["Use wider plant spacing", "Avoid overhead irrigation", "Use certified disease-free seeds"], ["Apply azoxystrobin fungicide", "Remove infected material", "Spray at first signs"]),
+    "Tomato__Tomato_YellowLeaf__Curl_Virus": ("Yellow Leaf Curl Virus spread by whiteflies causes curling yellowing and stunted growth.", ["Whiteflies transmitting virus", "Infected transplants nearby", "Warm weather increasing whiteflies"], ["Use yellow sticky traps", "Cover plants with mesh", "Plant resistant varieties"], ["Remove infected plants immediately", "Apply insecticide for whiteflies", "No cure - control the vector"]),
+    "Tomato__Tomato_mosaic_virus": ("Mosaic Virus causes mosaic green patterns leaf distortion and stunted growth.", ["Contact through infected tools", "Infected seeds", "Aphids spreading virus"], ["Disinfect tools with bleach", "Wash hands before handling", "Remove infected plants"], ["No chemical cure available", "Control aphids with soap spray", "Plant resistant varieties next season"]),
+    "Tomato_healthy": ("Your tomato plant is healthy with deep green firm leaves and no signs of disease.", ["No disease detected", "Good growing conditions", "Proper care maintained"], ["Continue regular watering", "Monitor weekly for signs", "Maintain fertilization schedule"], ["No treatment needed", "Continue current care", "Keep area weed-free"]),
+}
+
+def get_advisory(disease):
+    if disease not in ADVISORY:
+        return "Advisory not available."
+    desc, causes, prev, treat = ADVISORY[disease]
+    return f"""**Description:** {desc}
+
+**Causes:**
+- {causes[0]}
+- {causes[1]}
+- {causes[2]}
+
+**Prevention:**
+- {prev[0]}
+- {prev[1]}
+- {prev[2]}
+
+**Treatment:**
+- {treat[0]}
+- {treat[1]}
+- {treat[2]}"""
+
+device = torch.device("cpu")
+
+def build_model(num_classes=10):
+    model = models.resnet50(weights=None)
+    in_features = model.fc.in_features
+    model.fc = nn.Sequential(
+        nn.Dropout(p=0.4),
+        nn.Linear(in_features, 256),
+        nn.ReLU(),
+        nn.Dropout(p=0.3),
+        nn.Linear(256, num_classes)
+    )
+    return model
+
+model = build_model()
+checkpoint = torch.load("best_model.pth", map_location="cpu")
+model.load_state_dict(checkpoint["model_state"])
+model.eval()
+
+transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+])
+
+def predict(image):
+    if image is None:
+        return "Please upload an image.", "No advisory.", {}
+    img_tensor = transform(image).unsqueeze(0)
+    with torch.no_grad():
+        outputs = model(img_tensor)
+        probs = torch.softmax(outputs, dim=1)
+        conf, pred_idx = probs.max(1)
+    predicted = class_names[pred_idx.item()]
+    confidence = conf.item()
+    top3_probs, top3_idx = probs.topk(3, dim=1)
+    top3 = {display_names[class_names[i]]: float(p) for i, p in zip(top3_idx[0], top3_probs[0])}
+    result = f"## {display_names[predicted]}\\nConfidence: {confidence:.1%}"
+    return result, get_advisory(predicted), top3
+
+with gr.Blocks(title="Tomato Disease Detector") as demo:
+    gr.Markdown("# Tomato Plant Disease Detector\\nUpload a tomato leaf image to detect disease and get farming advice.\\n**Accuracy: 98.42% | F1 Score: 0.9796**")
+    with gr.Row():
+        with gr.Column(scale=1):
+            img_input = gr.Image(type="pil", label="Upload Leaf Image")
+            btn = gr.Button("Analyze Leaf", variant="primary")
+        with gr.Column(scale=2):
+            result_out = gr.Markdown(label="Result")
+            advisory_out = gr.Markdown(label="Advisory")
+            conf_out = gr.Label(label="Top 3 Predictions", num_top_classes=3)
+    btn.click(fn=predict, inputs=img_input, outputs=[result_out, advisory_out, conf_out])
+
+demo.launch()
+''')
+
+print("✅ app.py done!")
+import shutil
+
+# Copy model and class names
+shutil.copy('/content/drive/MyDrive/tomato_model/best_model.pth',
+            '/content/hf_space/best_model.pth')
+shutil.copy('/content/outputs/class_names.json',
+            '/content/hf_space/class_names.json')
+
+# Upload all files
+for filename in ['README.md', 'requirements.txt',
+                 'app.py', 'class_names.json', 'best_model.pth']:
+    print(f"Uploading {filename}...")
+    api.upload_file(
+        path_or_fileobj=f"/content/hf_space/{filename}",
+        path_in_repo=filename,
+        repo_id="Kavyasakthivel/tomato-disease-detector-model",
+        repo_type="space",
+        token=HF_TOKEN
+    )
+    print(f"✅ {filename} done!")
+
+print("\n🎉 All uploaded!")
+print("🌐 https://huggingface.co/spaces/Kavyasakthivel/tomato-disease-detector-model")
+**Configure git**
+GITHUB_TOKEN    = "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"          # ← paste your GitHub token here
+GITHUB_USERNAME = "Kavya1245"
+REPO_NAME       = "tomato-disease-detection-model"
+
+!git config --global user.email "kavya22s145@gmail.com"
+!git config --global user.name "Kavya1245"
+
+print("✅ Git configured!")
+**Prepare all files**
+import os
+import shutil
+
+os.makedirs('/content/github_upload', exist_ok=True)
+os.makedirs('/content/github_upload/outputs', exist_ok=True)
+
+# Copy all files
+files = {
+    '/content/hf_space/app.py'                    : 'app.py',
+    '/content/hf_space/requirements.txt'          : 'requirements.txt',
+    '/content/hf_space/class_names.json'          : 'class_names.json',
+    '/content/hf_space/README.md'                 : 'README.md',
+    '/content/outputs/class_distribution.png'     : 'outputs/class_distribution.png',
+    '/content/outputs/sample_images.png'          : 'outputs/sample_images.png',
+    '/content/outputs/training_curves.png'        : 'outputs/training_curves.png',
+    '/content/outputs/confusion_matrix.png'       : 'outputs/confusion_matrix.png',
+}
+
+for src, dst in files.items():
+    try:
+        shutil.copy(src, f'/content/github_upload/{dst}')
+        print(f"✅ {dst}")
+    except:
+        print(f"⚠️ Skipped {dst} - not found")
+
+print("\n✅ All files ready!")
+**Push to GitHub**
+os.chdir('/content/github_upload')
+
+# Remove old git if exists
+!rm -rf .git
+
+# Fresh start
+!git init
+!git add .
+!git commit -m "Tomato disease detection - Accuracy 98.42% F1 Score 0.9796"
+
+# Push to GitHub
+REMOTE_URL = f"https://{GITHUB_TOKEN}@github.com/{GITHUB_USERNAME}/{REPO_NAME}.git"
+!git branch -M main
+!git remote add origin {REMOTE_URL}
+!git push -u origin main
+
+print(f"\n🎉 Done!")
+print(f"🌐 https://github.com/{GITHUB_USERNAME}/{REPO_NAME}")
